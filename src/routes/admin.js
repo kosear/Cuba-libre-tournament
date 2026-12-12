@@ -47,5 +47,5 @@ adminRoutes.post('/settings', (req, res) => {
 
 adminRoutes.post('/undo', (req, res) => run(res, () => { undo(); }));
 adminRoutes.post('/redo', (req, res) => run(res, () => { redo(); }));
-// Cancel the tournament: the current one is deleted completely, a new empty one starts.
+// Cancel the tournament: a new empty one starts; the cancelled one is kept, undo reopens it at its last step.
 adminRoutes.post('/tournaments', (req, res) => run(res, () => { cancelTournament(req.admin.id); }));

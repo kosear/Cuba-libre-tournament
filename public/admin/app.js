@@ -621,6 +621,7 @@ function describe(e) {
     case 'player.replace': return p.withId
       ? t('log.player.swap', { player: playerName(p.id), name: playerName(p.withId) })
       : t('log.player.replace', { player: playerName(p.id), name: p.name });
+    case 'tournament.cancel': return t('log.tournament.cancel');
     case 'tournament.start': return t('log.tournament.start') + (p.withdraw?.length
       ? `; ${p.withdraw.map((id) => t('log.player.withdraw', { player: playerName(id) })).join(', ')}` : '');
     case 'match.result': {

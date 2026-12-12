@@ -2,6 +2,21 @@
 
 Newest on top. What to write and when: section 5 of `CLAUDE.md`.
 
+## 2026-12-12 — «Cancel tournament» can be undone
+
+- A cancelled tournament is no longer deleted. New column `tournaments.status` (migration 005): `active`, `undone`,
+  `discarded`. The current tournament is the newest `active` one; older `active` ones were cancelled.
+- Undo and redo run in one line across tournaments. When the current tournament has no active action left, undo reopens the
+  cancelled one at its last step (the new one becomes `undone`). When it has no undone action left, redo cancels it again.
+  A new action, or another cancel, drops what could be redone: undone actions and undone tournaments become `discarded`.
+  Cancelling an empty tournament starts no new one.
+- The admin journal gets an entry `tournament.cancel` (not stored as an action): the oldest step of a tournament started by a
+  cancel, and the newest, `undone`, in a tournament reopened by undo.
+- The board shows the victory screen only when exactly one new result arrives. A reopened tournament brings back all its
+  results at once, and they are not «just played».
+- Old tournaments replay unchanged. Tournaments cancelled before this change were deleted and cannot be reopened.
+  For the archive: after an undo of a cancel, the next state is the old tournament again, not a new one.
+
 ## 2026-10-16 — Qualified among the play-off contenders
 
 - A `contenders` entry with names can carry `qualified: true`: that player is certain to go through (the group is over or

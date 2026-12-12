@@ -1,5 +1,7 @@
 // Action log storage: the current tournament, its actions, undo/redo.
 // The tournament state is never stored, it is rebuilt from the active actions (and cached in memory).
+// Undo and redo are one line across tournaments: «Cancel tournament» keeps the cancelled one, and undo reopens it
+// at its last step once the new tournament has nothing left to undo (tournaments.status, migrations/005).
 import crypto from 'node:crypto';
 import { db } from './db.js';
 import { applyInPlace, initialState, actionKeys, DomainError } from './domain/engine.js';
@@ -9,9 +11,25 @@ const JOURNAL_LIMIT = 300;
 let cache = null; // { tournamentId, version, state }
 
 export function currentTournamentId() {
-  const row = db.prepare('SELECT id FROM tournaments ORDER BY id DESC LIMIT 1').get();
+  const row = db.prepare("SELECT id FROM tournaments WHERE status = 'active' ORDER BY id DESC LIMIT 1").get();
   if (row) return row.id;
   return db.prepare('INSERT INTO tournaments DEFAULT VALUES').run().lastInsertRowid;
+}
+
+/** The tournament cancelled to start this one: undo reopens it once this one has nothing left to undo. */
+function cancelledBefore(tid) {
+  return db.prepare("SELECT id FROM tournaments WHERE status = 'active' AND id < ? ORDER BY id DESC LIMIT 1").get(tid)?.id ?? null;
+}
+
+/** The tournament whose start (the cancel of this one) was undone: redo brings it back. */
+function undoneAfter(tid) {
+  return db.prepare("SELECT id FROM tournaments WHERE status = 'undone' AND id > ? ORDER BY id LIMIT 1").get(tid)?.id ?? null;
+}
+
+/** A new step makes everything undone unreachable, as with Ctrl+Z: undone actions and undone tournaments. */
+function discardUndone(tid) {
+  db.prepare("UPDATE actions SET status = 'discarded' WHERE tournament_id = ? AND status = 'undone'").run(tid);
+  db.prepare("UPDATE tournaments SET status = 'discarded' WHERE status = 'undone'").run();
 }
 
 function activeActions(tid) {
@@ -92,35 +110,59 @@ export function addAction({ clientId, type, payload, adminId, base, tournamentId
     if (base !== undefined) checkConflict(tid, Number(base) || 0, adminId, String(type), p);
     const state = structuredClone(getTournamentState());
     applyInPlace(state, { type: String(type), payload: p }); // throws if not allowed
-    db.prepare("UPDATE actions SET status = 'discarded' WHERE tournament_id = ? AND status = 'undone'").run(tid);
+    discardUndone(tid);
     db.prepare('INSERT INTO actions (tournament_id, client_id, admin_id, type, payload) VALUES (?, ?, ?, ?, ?)')
       .run(tid, cid, adminId ?? null, String(type), JSON.stringify(p));
     return { duplicate: false };
   })();
 }
 
+/** Undo the newest active action; with none left, undo the cancel: the cancelled tournament is current again, at its last step. */
 export function undo() {
-  const tid = currentTournamentId();
-  const last = db.prepare("SELECT id FROM actions WHERE tournament_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1").get(tid);
-  if (!last) throw new DomainError('nothing_to_undo');
-  db.prepare("UPDATE actions SET status = 'undone' WHERE id = ?").run(last.id);
+  db.transaction(() => {
+    const tid = currentTournamentId();
+    const last = db.prepare("SELECT id FROM actions WHERE tournament_id = ? AND status = 'active' ORDER BY id DESC LIMIT 1").get(tid);
+    if (last) {
+      db.prepare("UPDATE actions SET status = 'undone' WHERE id = ?").run(last.id);
+      return;
+    }
+    if (!cancelledBefore(tid)) throw new DomainError('nothing_to_undo');
+    db.prepare("UPDATE tournaments SET status = 'undone' WHERE id = ?").run(tid);
+  })();
 }
 
+/** Redo the oldest undone action; with none left, redo the cancel: the next tournament is current again. */
 export function redo() {
-  const tid = currentTournamentId();
-  const next = db.prepare("SELECT id FROM actions WHERE tournament_id = ? AND status = 'undone' ORDER BY id LIMIT 1").get(tid);
-  if (!next) throw new DomainError('nothing_to_redo');
-  db.prepare("UPDATE actions SET status = 'active' WHERE id = ?").run(next.id);
+  db.transaction(() => {
+    const tid = currentTournamentId();
+    const next = db.prepare("SELECT id FROM actions WHERE tournament_id = ? AND status = 'undone' ORDER BY id LIMIT 1").get(tid);
+    if (next) {
+      db.prepare("UPDATE actions SET status = 'active' WHERE id = ?").run(next.id);
+      return;
+    }
+    const after = undoneAfter(tid);
+    if (!after) throw new DomainError('nothing_to_redo');
+    db.prepare("UPDATE tournaments SET status = 'active' WHERE id = ?").run(after);
+  })();
 }
 
-/** Cancel the current tournament: delete it with its whole action log, start an empty one. Hourly backups stay. */
+/**
+ * Cancel the current tournament and start an empty one. The cancelled tournament stays in the database with its log:
+ * undo reopens it at its last step. Cancelling a tournament that is already empty only clears what could be redone.
+ */
 export function cancelTournament(adminId) {
   db.transaction(() => {
     const tid = currentTournamentId();
-    db.prepare('DELETE FROM actions WHERE tournament_id = ?').run(tid);
-    db.prepare('DELETE FROM tournaments WHERE id = ?').run(tid);
+    discardUndone(tid);
+    if (!db.prepare("SELECT 1 FROM actions WHERE tournament_id = ? AND status = 'active' LIMIT 1").get(tid)) return;
     db.prepare('INSERT INTO tournaments (created_by) VALUES (?)').run(adminId ?? null);
   })();
+}
+
+/** A journal entry for a tournament cancel (the start of tournament `tid`), so undo and redo show what they do. */
+function cancelEntry(tid, status) {
+  const t = db.prepare('SELECT t.created_at, ad.username AS admin FROM tournaments t LEFT JOIN admins ad ON ad.id = t.created_by WHERE t.id = ?').get(tid);
+  return { id: `t${tid}`, type: 'tournament.cancel', payload: {}, status, created_at: t.created_at, admin: t.admin };
 }
 
 /**
@@ -148,6 +190,10 @@ export function journal() {
     if (id && p.name) names[id] = p.name;
   }
   const entries = rows.map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
+  // The cancel that started this tournament is its oldest step, an undone cancel after it the next one to redo.
+  const after = undoneAfter(tid);
+  if (after) entries.unshift(cancelEntry(after, 'undone'));
+  if (cancelledBefore(tid)) entries.push(cancelEntry(tid, 'active'));
   // undone actions are always the tail of the non-discarded ones (a new action discards them), so this replays a real past
   const replay = initialState();
   for (const r of db.prepare("SELECT type, payload FROM actions WHERE tournament_id = ? AND status IN ('active', 'undone') ORDER BY id").all(tid)) {

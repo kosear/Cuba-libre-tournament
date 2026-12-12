@@ -511,7 +511,8 @@ function hypeOf(m) {
 }
 
 // ---------- victory screen ----------
-// A new result (not on page load, not a forfeit, not the final: the podium celebrates that) first shows the winner's
+// A new result (not on page load, not a forfeit, not the final: the podium celebrates that, not several results at once:
+// a cancelled tournament brought back by undo has nothing just played) first shows the winner's
 // mascot shoving the loser's away and jumping up the stairs, for VICTORY_MS; the call screen for the next match waits.
 let seenResults = null; // ids of the matches with a result, as of the last state
 let victory = null; // { id, timer }
@@ -522,7 +523,7 @@ function updateVictory() {
   const fresh = seenResults ? T.results.filter((r) => !seenResults.has(r.id)) : [];
   seenResults = ids;
   if (victory && !ids.has(victory.id)) hideVictory(); // undone
-  const r = fresh[0]; // results come newest first
+  const r = fresh.length === 1 ? fresh[0] : null;
   if (!loaded || !r || r.forfeit || r.stage === 'playoff' && r.id === 'final' || !r.p1 || !r.p2) return;
   clearTimeout(victory?.timer);
   hideCall();

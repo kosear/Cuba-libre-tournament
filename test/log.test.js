@@ -81,3 +81,104 @@ test('an old action the rules no longer allow is skipped on replay, not fatal', 
   add(ann, 'player.add', { id: 'p1', name: 'P1', groupId: 'G' });
   assert.equal(log.getTournamentState().players.p1.name, 'P1');
 });
+
+test('undo and redo go back and forth one action at a time; a new action drops what was undone', () => {
+  log.cancelTournament(ann);
+  add(ann, 'group.add', { id: 'U', name: 'U' });
+  add(ann, 'player.add', { id: 'u1', name: 'U1', groupId: 'U' });
+  add(ann, 'player.add', { id: 'u2', name: 'U2', groupId: 'U' });
+  log.undo();
+  log.undo();
+  assert.deepEqual(Object.keys(log.getTournamentState().players), []);
+  assert.equal(log.journal().canRedo, true);
+  log.redo();
+  assert.deepEqual(Object.keys(log.getTournamentState().players), ['u1']);
+  log.redo();
+  assert.deepEqual(Object.keys(log.getTournamentState().players), ['u1', 'u2']);
+  fails('nothing_to_redo', () => log.redo());
+  log.undo();
+  add(ann, 'player.add', { id: 'u3', name: 'U3', groupId: 'U' });
+  fails('nothing_to_redo', () => log.redo());
+  assert.deepEqual(Object.keys(log.getTournamentState().players), ['u1', 'u3']);
+});
+
+test('undo after «Cancel tournament» reopens it at its last step, redo cancels it again', () => {
+  log.cancelTournament(ann);
+  const old = log.currentTournamentId();
+  add(ann, 'group.add', { id: 'R', name: 'R' });
+  for (const p of ['r1', 'r2', 'r3', 'r4']) add(ann, 'player.add', { id: p, name: p, groupId: 'R' });
+  add(ann, 'tournament.start', { seed: 3 });
+  const m = log.getTournamentState().queue[0];
+  add(ann, 'match.result', { id: m, winner: 1, balls: 2 });
+  const before = structuredClone(log.getTournamentState());
+
+  log.cancelTournament(bob);
+  const fresh = log.currentTournamentId();
+  assert.notEqual(fresh, old);
+  assert.equal(log.getTournamentState().phase, 'setup');
+  const j = log.journal();
+  assert.equal(j.canUndo, true);
+  assert.deepEqual(j.entries.map((e) => [e.type, e.status, e.admin]), [['tournament.cancel', 'active', 'bob']]);
+
+  log.undo(); // the cancel
+  assert.equal(log.currentTournamentId(), old);
+  assert.deepEqual(log.getTournamentState(), before);
+  const j2 = log.journal();
+  assert.equal(j2.canRedo, true);
+  assert.deepEqual([j2.entries[0].type, j2.entries[0].status], ['tournament.cancel', 'undone']);
+
+  log.redo(); // cancelled again
+  assert.equal(log.currentTournamentId(), fresh);
+  assert.equal(log.getTournamentState().phase, 'setup');
+
+  // actions of the new tournament are undone first, then the cancel; redo in the opposite order
+  add(bob, 'group.add', { id: 'N', name: 'N' });
+  log.undo();
+  log.undo();
+  assert.equal(log.currentTournamentId(), old);
+  log.redo();
+  assert.equal(log.currentTournamentId(), fresh);
+  assert.equal(log.getTournamentState().phase, 'setup');
+  assert.deepEqual(log.getTournamentState().groups.map((g) => g.id), []);
+  log.redo();
+  assert.deepEqual(log.getTournamentState().groups.map((g) => g.id), ['N']);
+  log.undo();
+  log.undo();
+
+  // a new action on the reopened tournament drops the cancel for good
+  add(ann, 'player.rename', { id: 'r1', name: 'Ray' });
+  fails('nothing_to_redo', () => log.redo());
+  assert.equal(log.currentTournamentId(), old);
+  // an action sent for the dropped tournament is rejected
+  fails('tournament_changed', () => add(bob, 'group.add', { id: 'Y', name: 'Y' }, { tournamentId: fresh }));
+});
+
+test('two cancels in a row are undone one after the other', () => {
+  const first = log.currentTournamentId();
+  log.cancelTournament(ann);
+  const second = log.currentTournamentId();
+  add(ann, 'group.add', { id: 'S', name: 'S' });
+  log.cancelTournament(ann);
+  const third = log.currentTournamentId();
+  log.undo();
+  assert.equal(log.currentTournamentId(), second);
+  log.undo(); // group S
+  log.undo();
+  assert.equal(log.currentTournamentId(), first);
+  log.redo();
+  log.redo();
+  log.redo();
+  assert.equal(log.currentTournamentId(), third);
+});
+
+test('cancelling an empty tournament starts nothing new, only clears redo', () => {
+  log.cancelTournament(ann);
+  const tid = log.currentTournamentId();
+  add(ann, 'group.add', { id: 'E', name: 'E' });
+  log.undo();
+  log.cancelTournament(ann);
+  assert.equal(log.currentTournamentId(), tid);
+  fails('nothing_to_redo', () => log.redo());
+  log.undo(); // the cancel before it
+  assert.notEqual(log.currentTournamentId(), tid);
+});
